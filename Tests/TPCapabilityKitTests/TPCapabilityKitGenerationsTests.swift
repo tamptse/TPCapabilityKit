@@ -11,32 +11,35 @@ struct TPCapabilityKitGenerationsTests {
         let gateCap = Capability.custom("genGate_\(UUID().uuidString)")
         let gatePlugin = "GenGate_\(UUID().uuidString)"
 
-        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-            var completions = 0
-            func checkDone() {
-                completions += 1
-                if completions == 2 { done.resume() }
+        // Both generations complete concurrently, so the count lives in an actor.
+        let completions = Probe()
+        let completed = AsyncGate()
+        let countCompletion: @Sendable (Lease) -> Void = { _ in
+            Task {
+                await completions.inc()
+                completed.signal()
             }
-
-            store.scheduleTask(
-                TaskDescriptor(requiredCapabilities: [gateCap], timeout: 30.0),
-                task: {},
-                completion: { _ in checkDone() }
-            )
-            #expect(store.pendingTaskCount == 1)
-
-            store.configureScheduler(.init(defaultTimeout: 30.0, maxPerCapability: 5, maxGlobal: 20))
-            #expect(store.pendingTaskCount == 1)
-
-            store.scheduleTask(
-                TaskDescriptor(requiredCapabilities: [gateCap], timeout: 30.0),
-                task: {},
-                completion: { _ in checkDone() }
-            )
-            #expect(store.pendingTaskCount == 2)
-
-            store.registerCapability(for: gatePlugin, capabilities: [gateCap])
         }
+
+        store.scheduleTask(
+            TaskDescriptor(requiredCapabilities: [gateCap], timeout: 30.0),
+            task: {},
+            completion: countCompletion
+        )
+        #expect(store.pendingTaskCount == 1)
+
+        store.configureScheduler(.init(defaultTimeout: 30.0, maxPerCapability: 5, maxGlobal: 20))
+        #expect(store.pendingTaskCount == 1)
+
+        store.scheduleTask(
+            TaskDescriptor(requiredCapabilities: [gateCap], timeout: 30.0),
+            task: {},
+            completion: countCompletion
+        )
+        #expect(store.pendingTaskCount == 2)
+
+        store.registerCapability(for: gatePlugin, capabilities: [gateCap])
+        await completed.waitUntil { await completions.count == 2 }
 
         #expect(store.pendingTaskCount == 0)
         #expect(store.activeTaskCount == 0)
