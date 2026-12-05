@@ -234,3 +234,19 @@ final class ConcurrencyController: @unchecked Sendable {
         return true
     }
 }
+
+// MARK: - Deterministic test facet (test-only rendezvous)
+
+extension ConcurrencyController {
+    private var parkedWaiterCount: Int {
+        lock.withLock { waiters.count }
+    }
+
+    func waitForParkedWaiters(count expected: Int) async {
+        let giveUp = Date().addingTimeInterval(5)
+        while parkedWaiterCount < expected {
+            precondition(Date() < giveUp, "no waiter parked (expected \(expected))")
+            await Task.yield()
+        }
+    }
+}

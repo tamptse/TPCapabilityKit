@@ -162,4 +162,8 @@ extension StoreSchedulingGenerations {
     func waitForDeterministicWaiters(count expected: Int) async {
         await clock.waitForWaiters(count: expected)
     }
+
+    func waitForParkedSlotWaiters(count expected: Int) async {
+        await slots.waitForParkedWaiters(count: expected)
+    }
 }

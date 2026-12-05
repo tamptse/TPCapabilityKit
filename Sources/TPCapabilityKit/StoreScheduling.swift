@@ -155,4 +155,8 @@ extension DynamicStore {
     func waitForDeterministicWaiters(count expected: Int) async {
         await scheduling.waitForDeterministicWaiters(count: expected)
     }
+
+    func waitForParkedSlotWaiters(count expected: Int) async {
+        await scheduling.waitForParkedSlotWaiters(count: expected)
+    }
 }

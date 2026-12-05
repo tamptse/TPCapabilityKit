@@ -39,7 +39,7 @@ struct PathLocalityTests {
             }
         })
 
-        for _ in 0..<50 { await Task.yield() }
+        await store.waitForParkedSlotWaiters(count: 1)
         store.unregisterCapability(for: pluginId)
         release.finish()
         await blockerDone.wait()
