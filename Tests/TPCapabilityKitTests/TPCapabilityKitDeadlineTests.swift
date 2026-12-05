@@ -70,6 +70,34 @@ struct DeadlineTests {
         #expect(lease.state == .expired)
     }
 
+    @Test("an immediate operation never strands the cancelled clock sleeper")
+    func immediateOperationNeverStrandsSleeper() async {
+        let clock = makeDeterministicClock()
+        let deadline = Deadline(
+            task: TaskDescriptor(requiredCapabilities: []), default: 30.0, clock: clock
+        )
+        let finished = Probe()
+        let rounds = 5_000
+
+        let races = Task {
+            for _ in 0..<rounds {
+                _ = await deadline.raceValue { "done" }
+                await finished.inc()
+            }
+        }
+        let giveUp = Date().addingTimeInterval(10)
+        while await finished.count < rounds, Date() < giveUp {
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        let finishedUnaided = await finished.count
+        while await finished.count < rounds {
+            await clock.advance(by: 30.0)
+        }
+        await races.value
+
+        #expect(finishedUnaided == rounds)
+    }
+
     @Test("operation wins the single race when the clock never fires")
     func operationWinsSingleRace() async {
         let (store, pluginId) = makeStoreWithCap([.heavyTask], prefix: "ExpiryWin")

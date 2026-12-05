@@ -137,7 +137,9 @@ final class VirtualTime: @unchecked Sendable {
                 var immediate: CheckedContinuation<Void, Never>?
                 lock.withLock {
                     let deadline = now + timeout
-                    if deadline <= now {
+                    // The cancel flag is set before onCancel takes this lock, so a cancel
+                    // that already ran is seen here instead of stranding the continuation.
+                    if deadline <= now || Task.isCancelled {
                         immediate = cont
                     } else {
                         waiters[id] = (deadline, cont)
