@@ -129,9 +129,9 @@ struct TasksSeamsTests {
             priority: .high,
             timeout: 10.0
         )
-        scheduler.schedule(low, taskExecution: {
+        scheduler.schedule(high, taskExecution: {
             await probe.enter()
-            await order.append("low")
+            await order.append("high")
             await probe.exit()
         }, completion: { _ in
             Task {
@@ -139,9 +139,9 @@ struct TasksSeamsTests {
                 drained.signal()
             }
         })
-        scheduler.schedule(high, taskExecution: {
+        scheduler.schedule(low, taskExecution: {
             await probe.enter()
-            await order.append("high")
+            await order.append("low")
             await probe.exit()
         }, completion: { _ in
             Task {
@@ -160,6 +160,35 @@ struct TasksSeamsTests {
         #expect(await completions.count == 3)
         #expect(scheduler.pendingCount == 0)
         #expect(scheduler.activeCount == 0)
+    }
+
+    @Test("delivery order matches schedule order through Tasks seam")
+    func deliveryOrderMatchesScheduleOrder() async {
+        let (store, pluginId) = makeStoreWithCap([.heavyTask], prefix: "order")
+        defer { store.unregisterCapability(for: pluginId) }
+        let scheduler = makeScheduler(
+            store: store,
+            configuration: .init(defaultTimeout: 10.0, maxPerCapability: 100, maxGlobal: 1)
+        )
+        let started = AsyncGate()
+        let release = AsyncGate()
+        defer { release.finish() }
+
+        let holder = TaskDescriptor(requiredCapabilities: [.heavyTask], timeout: 10.0)
+        scheduler.schedule(holder, taskExecution: {
+            started.signal()
+            await release.wait()
+        })
+        await started.wait()
+
+        let ids = (0..<50).map { "order-\($0)_\(UUID().uuidString)" }
+        for id in ids {
+            let task = TaskDescriptor(id: id, requiredCapabilities: [.heavyTask], timeout: 10.0)
+            scheduler.schedule(task, taskExecution: {})
+        }
+        await scheduler.concurrencyController.waitForParkedWaiters(count: ids.count)
+
+        #expect(scheduler.concurrencyController.waitingTaskIds() == ids)
     }
 }
 

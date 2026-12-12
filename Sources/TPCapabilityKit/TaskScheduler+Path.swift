@@ -65,7 +65,10 @@ extension TaskScheduler {
                 continue
             }
 
-            Task { await self.activate(nextLease, race: race) }
+            // Reserve here, not inside the Task: Tasks may start out of creation order.
+            // No exit may separate these two lines, or the slot leaks.
+            let ticket = concurrencyController.reserve(for: nextLease)
+            Task { await self.activate(nextLease, ticket: ticket, race: race) }
         }
     }
 
@@ -99,7 +102,8 @@ extension TaskScheduler {
             return
         }
 
-        await activate(lease, race: race)
+        let ticket = concurrencyController.reserve(for: lease)
+        await activate(lease, ticket: ticket, race: race)
     }
 
     /// Point-in-time availability query for the entries and the gate below.
@@ -125,16 +129,11 @@ extension TaskScheduler {
     /// ObjC live-view tests may still call `Lease.activate()` directly to
     /// exercise the ObjcLease reflection.
     ///
-    /// Entry early exit stays a review-only fast path avoiding slot admission
-    /// when already unavailable; the post-admission re-check in the fused gate
-    /// below decides so TOCTOU between entry and admission cannot diverge from
-    /// the row write.
-    private func activate(_ lease: Lease, race: Deadline) async {
-        guard isAvailable(for: lease.task) else {
-            settle(lease, as: .failed)
-            return
-        }
-        await concurrencyController.withHold(for: lease) { admitted in
+    /// No early exit may precede `withHold`, or the reserved slot leaks;
+    /// availability is decided by the post-admission gate below so it cannot
+    /// diverge from the row write.
+    private func activate(_ lease: Lease, ticket: SlotTicket, race: Deadline) async {
+        await concurrencyController.withHold(ticket) { admitted in
             guard admitted else { return }
             let gate: ActivationGate = lock.withLock {
                 if lease.isTerminal {

@@ -1,16 +1,67 @@
 import Foundation
 
+/// One registration for a slot, keeping the admission outcome until the holder
+/// awaits it, so an eviction or cancel that lands first is not lost.
+final class SlotTicket: @unchecked Sendable {
+    private enum State {
+        case pending
+        case awaiting(CheckedContinuation<Bool, Never>)
+        case resolved(Bool)
+    }
+
+    let lease: Lease
+    private let lock = NSLock()
+    private var state = State.pending
+
+    fileprivate init(lease: Lease) {
+        self.lease = lease
+    }
+
+    /// First outcome wins. Resumes outside the ticket lock.
+    fileprivate func resolve(_ admitted: Bool) {
+        let continuation: CheckedContinuation<Bool, Never>? = lock.withLock {
+            switch state {
+            case .resolved:
+                return nil
+            case .pending:
+                state = .resolved(admitted)
+                return nil
+            case .awaiting(let waiting):
+                state = .resolved(admitted)
+                return waiting
+            }
+        }
+        continuation?.resume(returning: admitted)
+    }
+
+    /// At most one caller may await a ticket: a second one would drop the first
+    /// continuation and hang it.
+    fileprivate func admission() async -> Bool {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let outcome: Bool? = lock.withLock {
+                if case .resolved(let admitted) = state { return admitted }
+                state = .awaiting(continuation)
+                return nil
+            }
+            if let outcome {
+                continuation.resume(returning: outcome)
+            }
+        }
+    }
+}
+
 /// Concurrency limiter keyed by Capability sets, holders owned by Lease identity.
-/// Sole admission seam is `withHold(for:_:)` owning admission, first-fit FIFO
-/// wake order with skip, cancellable wait, and scope-exit release with the identity guard inside
-/// derived from the Lease so a displaced-active row's stale scope-exit cannot
-/// release the new holder's slot.
+/// Admission is register-then-hold: `reserve(for:)` plus `withHold(_:_:)` for the
+/// drain and retry paths, `withHold(for:_:)` refusing a duplicate Lease. Owns
+/// first-fit FIFO wake order with skip, cancellable wait, and scope-exit release
+/// with the identity guard inside derived from the Lease so a displaced-active
+/// row's stale scope-exit cannot release the new holder's slot.
 /// Displaced-active then self-heals: old scope-exit no-ops, new holder keeps its slot.
 final class ConcurrencyController: @unchecked Sendable {
-    private enum HoldAdmission: Sendable, Equatable {
-        case admitted
-        case parked
-        case duplicate
+    /// What registration does for a Lease that already holds a slot.
+    private enum HeldOwnerPolicy {
+        case waitBehindSelf
+        case refuse
     }
 
     private var maxPerCapability: Int?
@@ -59,61 +110,61 @@ final class ConcurrencyController: @unchecked Sendable {
         }
     }
 
-    /// Sole admission seam: runs `body` with whether the hold was admitted,
-    /// releasing on scope exit when admitted. Missed release is unrepresentable.
-    internal func withHold<R: Sendable>(for lease: Lease, _ body: (Bool) async -> R) async -> R {
-        guard await acquire(lease) else { return await body(false) }
-        defer { release(lease) }
+    /// Takes the Lease's place in the queue synchronously, so call order is
+    /// arrival order. A Lease still holding a slot (retry) waits behind itself.
+    /// Every ticket must reach `withHold(_:_:)`: otherwise its slot leaks and
+    /// the scheduler stalls once capacity runs out.
+    internal func reserve(for lease: Lease) -> SlotTicket {
+        register(lease, whenHeld: .waitBehindSelf)
+    }
+
+    /// Runs `body` with whether the ticket was admitted, releasing on scope exit
+    /// when admitted. Cancelling an already admitted wait releases nothing early.
+    internal func withHold<R: Sendable>(
+        _ ticket: SlotTicket,
+        _ body: (Bool) async -> R
+    ) async -> R {
+        let admitted = await withTaskCancellationHandler {
+            await ticket.admission()
+        } onCancel: {
+            self.cancel(ticket.lease)
+        }
+        guard admitted else { return await body(false) }
+        defer { release(ticket.lease) }
         return await body(true)
     }
 
-    private func acquire(_ lease: Lease) async -> Bool {
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-                let decision = self.park(lease) { admitted in
-                    continuation.resume(returning: admitted)
-                }
-                switch decision {
-                case .admitted:
-                    continuation.resume(returning: true)
-                case .duplicate:
-                    continuation.resume(returning: false)
-                case .parked:
-                    if Task.isCancelled {
-                        self.cancel(lease)
-                    }
-                }
-            }
-        } onCancel: {
-            self.cancel(lease)
-        }
+    /// Register and hold in one step, refusing a Lease already held or queued.
+    internal func withHold<R: Sendable>(for lease: Lease, _ body: (Bool) async -> R) async -> R {
+        await withHold(register(lease, whenHeld: .refuse), body)
     }
 
+    private func register(_ lease: Lease, whenHeld policy: HeldOwnerPolicy) -> SlotTicket {
+        let ticket = SlotTicket(lease: lease)
+        if let admitted = enqueue(ticket, whenHeld: policy) {
+            ticket.resolve(admitted)
+        }
+        return ticket
+    }
+
+    /// Returns the immediate outcome, or nil when the ticket joined the queue.
     /// Newcomers never overtake queued waiters: the waiters.isEmpty gate forces
     /// parking behind any queued waiter even when capacity is free.
-    private func park(
-        _ lease: Lease,
-        resume: @Sendable @escaping (Bool) -> Void
-    ) -> HoldAdmission {
-        let keys = lease.task.requiredCapabilities
-        let taskId = lease.task.id
-        let owner = ObjectIdentifier(lease)
+    private func enqueue(_ ticket: SlotTicket, whenHeld policy: HeldOwnerPolicy) -> Bool? {
+        let keys = ticket.lease.task.requiredCapabilities
+        let taskId = ticket.lease.task.id
+        let owner = ObjectIdentifier(ticket.lease)
         return lock.withLock {
-            if isDuplicate(owner: owner) { return .duplicate }
+            if waiters.contains(where: { $0.owner == owner }) { return false }
+            if policy == .refuse, heldKeys[owner] != nil { return false }
             if waiters.isEmpty, tryInstall(keys: keys, taskId: taskId, owner: owner) {
-                return .admitted
+                return true
             }
-            waiters.append(Waiter(keys: keys, taskId: taskId, owner: owner, resume: resume))
-            return .parked
+            waiters.append(Waiter(keys: keys, taskId: taskId, owner: owner) {
+                ticket.resolve($0)
+            })
+            return nil
         }
-    }
-
-    /// Single duplicate-ownership query over held slots plus the queued wait:
-    /// a Lease parks at most once across both collections. Call only with
-    /// `lock` held.
-    private func isDuplicate(owner: ObjectIdentifier) -> Bool {
-        heldKeys[owner] != nil
-            || waiters.contains(where: { $0.owner == owner })
     }
 
     private enum WaiterEviction: Sendable {
@@ -220,8 +271,10 @@ final class ConcurrencyController: @unchecked Sendable {
         return held.keys
     }
 
-    /// Atomic check-and-install; call only with `lock` held.
+    /// Atomic check-and-install; call only with `lock` held. An owner holds at
+    /// most one slot, so a retry queued behind itself waits for its release.
     private func tryInstall(keys: Set<Capability>, taskId: String, owner: ObjectIdentifier) -> Bool {
+        guard heldKeys[owner] == nil else { return false }
         if let maxGlobal = maxGlobal {
             guard globalSlots < maxGlobal else { return false }
         }
@@ -240,6 +293,10 @@ final class ConcurrencyController: @unchecked Sendable {
 extension ConcurrencyController {
     private var parkedWaiterCount: Int {
         lock.withLock { waiters.count }
+    }
+
+    func waitingTaskIds() -> [String] {
+        lock.withLock { waiters.map(\.taskId) }
     }
 
     func waitForParkedWaiters(count expected: Int) async {

@@ -478,7 +478,7 @@ struct D6DecisionTableTests {
         })
 
         await startedFirst.wait()
-        for _ in 0..<200 { await Task.yield() }
+        await scheduler.concurrencyController.waitForParkedWaiters(count: 1)
         scheduler.settle(firstLease, as: .failed)
         await doneFirst.wait()
         for _ in 0..<200 { await Task.yield() }
